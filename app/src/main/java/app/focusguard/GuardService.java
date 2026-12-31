@@ -49,6 +49,11 @@ public final class GuardService extends AccessibilityService {
      * so that switch is not mistaken for a swipe.
      */
     private static final long SETTLE_MS = 2000;
+    private static final int SHELF_IDLE = 0, SHELF_WAIT_MENU = 1;
+    private static final long SHELF_MENU_TIMEOUT_MS = 1800;
+    private static final long SHELF_AFTER_OK_MS = 3500;
+    private static final long SHELF_AFTER_SCROLL_MS = 350;
+    private static final int SHELF_MAX_PER_SESSION = 3;
 
     // live in-process status & non-personal diagnostics (read by MainActivity)
     static volatile boolean running;
@@ -60,6 +65,7 @@ public final class GuardService extends AccessibilityService {
     static volatile long liveFgSince;
     static volatile String lastYtTab = "-";
     static volatile String lastYtPager = "-";
+    static volatile String lastYtShelf = "-";
     static volatile int lastYtPageKey;
     static volatile boolean lastYtLinkOpen, lastYtSawNormal;
     static volatile String lastAction = "-";
@@ -80,6 +86,7 @@ public final class GuardService extends AccessibilityService {
                 + "Aktif takip: " + fgName + " · pencere: " + lastRootMode + "\n"
                 + "Son olay: " + lastEventPkg + " (" + evAge + ")\n"
                 + "YouTube sekme: " + lastYtTab + " · pager: " + lastYtPager + "\n"
+                + "YouTube raf: " + lastYtShelf + "\n"
                 + "YouTube key: " + lastYtPageKey
                 + " · linkOpen=" + lastYtLinkOpen + " · sawNormal=" + lastYtSawNormal + "\n"
                 + "Son işlem: " + lastAction + "\n"
@@ -89,7 +96,7 @@ public final class GuardService extends AccessibilityService {
     // settings
     private final boolean[] master = new boolean[2], brk = new boolean[2], goalOn = new boolean[2];
     private final long[] periodMs = new long[2], breakMs = new long[2], goalMs = new long[2];
-    private boolean igReels, igSwipe, ytShorts, ytSwipe;
+    private boolean igReels, igSwipe, ytShorts, ytSwipe, ytHomeShorts, ytInAppShorts;
 
     // persisted state (wall-clock ms)
     private final long[] freeUntil = new long[2], freeTotal = new long[2], freeNoted = new long[2];
@@ -105,6 +112,10 @@ public final class GuardService extends AccessibilityService {
     private boolean linkOpen;   // feed tab reached from an external shared link: one video may be watched
     private boolean tabTapped;  // the user tapped the Reels/Shorts tab: leave it
     private boolean sawNormal;  // user was browsing a normal tab (Home/etc.) before Shorts/Reels became selected
+    private boolean inAppTap;   // user clicked content inside YouTube (outside bottom bar)
+    private int shelfState, shelfDoneCount;
+    private long shelfMenuOpenedAt, shelfNextTryAt, shelfLastClickAt, lastYtScrollAt;
+    private boolean shelfSessionFailed;
     private int lastApp = -1, pageBase, scrollBase, pendingEnter = -1;
     private boolean receiver;
 
@@ -115,6 +126,8 @@ public final class GuardService extends AccessibilityService {
     private final Runnable recheck = () -> { try { checkLeft(System.currentTimeMillis(), false); } catch (Throwable t) { recordError(t); } };
     private final Runnable flusher = () -> { try { onFlush(); } catch (Throwable t) { recordError(t); } };
     private final Runnable reenter = () -> { try { onReenter(); } catch (Throwable t) { recordError(t); } };
+    private final Runnable shelfTimeout = () -> { try { onShelfTimeout(); } catch (Throwable t) { recordError(t); } };
+    private final Runnable shelfCheck = () -> { try { onShelfCheck(); } catch (Throwable t) { recordError(t); } };
     private final SharedPreferences.OnSharedPreferenceChangeListener onSettings = (p, k) -> {
         try {
             loadSettings();
@@ -181,6 +194,8 @@ public final class GuardService extends AccessibilityService {
         igSwipe = b("ig_swipe");
         ytShorts = b("yt_shorts");
         ytSwipe = b("yt_swipe");
+        ytHomeShorts = b("yt_home_shorts");
+        ytInAppShorts = b("yt_inapp_shorts");
     }
 
     private void loadState() {
@@ -274,7 +289,7 @@ public final class GuardService extends AccessibilityService {
         }
         if (!master[a]) return;
 
-        boolean feeds = a == IG ? (igReels || igSwipe) : (ytShorts || ytSwipe);
+        boolean feeds = a == IG ? (igReels || igSwipe) : (ytShorts || ytSwipe || ytHomeShorts || ytInAppShorts);
         AccessibilityNodeInfo root = foreground(a, e);
         if (root == null) {
             // Slow HyperOS app-launch animation: retry once shortly if we haven't entered yet.
@@ -299,10 +314,25 @@ public final class GuardService extends AccessibilityService {
         }
         int type = e.getEventType();
         if (feeds && (type == AccessibilityEvent.TYPE_VIEW_CLICKED || type == AccessibilityEvent.TYPE_VIEW_SELECTED)) {
-            onClick(a, root, e.getSource());
+            onClick(a, root, e.getSource(), type == AccessibilityEvent.TYPE_VIEW_CLICKED);
         }
-        if (gate(a, now) != ALLOW || !feeds) return;
-        if (type == AccessibilityEvent.TYPE_VIEW_SCROLLED && onScroll(a, e, now)) return;
+        if (gate(a, now) != ALLOW || !feeds) {
+            shelfState = SHELF_IDLE;
+            handler.removeCallbacks(shelfTimeout);
+            handler.removeCallbacks(shelfCheck);
+            return;
+        }
+        if (type == AccessibilityEvent.TYPE_VIEW_SCROLLED) {
+            if (onScroll(a, e, now)) return;
+            if (a == YT) {
+                lastYtScrollAt = now;
+                if (ytHomeShorts && shelfState == SHELF_IDLE && !shelfSessionFailed
+                        && shelfDoneCount < SHELF_MAX_PER_SESSION) {
+                    handler.removeCallbacks(shelfCheck);
+                    handler.postDelayed(shelfCheck, SHELF_AFTER_SCROLL_MS + 50);
+                }
+            }
+        }
         if (a == IG) instagram(root, now); else youtube(root, now);
     }
 
@@ -315,7 +345,7 @@ public final class GuardService extends AccessibilityService {
         long now = System.currentTimeMillis();
         if (fg >= 0) leave(now);
         enter(a, now);
-        boolean feeds = a == IG ? (igReels || igSwipe) : (ytShorts || ytSwipe);
+        boolean feeds = a == IG ? (igReels || igSwipe) : (ytShorts || ytSwipe || ytHomeShorts || ytInAppShorts);
         if (gate(a, now) == ALLOW && feeds) {
             if (a == IG) instagram(root, now); else youtube(root, now);
         }
@@ -396,11 +426,20 @@ public final class GuardService extends AccessibilityService {
         liveFg = a;
         fgSince = periodSince = enteredAt = liveFgSince = now;
         linkOpen = tabTapped = sawNormal = false;
+        inAppTap = false;
+        shelfState = SHELF_IDLE;
+        shelfDoneCount = 0;
+        shelfSessionFailed = false;
+        lastYtScrollAt = 0;
+        shelfNextTryAt = now + 450;
         pageBase = 0;
         scrollBase = 0;
         settleUntil = now + SETTLE_MS;
         lastAction = Store.PFX[a] + ":enter";
         overlay.restore();
+        handler.removeCallbacks(shelfTimeout);
+        handler.removeCallbacks(shelfCheck);
+        if (a == YT && ytHomeShorts) handler.postDelayed(shelfCheck, 550);
         handler.removeCallbacks(flusher);
         handler.postDelayed(flusher, FLUSH_MS);
     }
@@ -439,9 +478,13 @@ public final class GuardService extends AccessibilityService {
         liveFgSince = 0;
         pageBase = 0;
         scrollBase = 0;
+        shelfState = SHELF_IDLE;
+        inAppTap = false;
         used[a] += Math.max(0, now - periodSince);
         leftAt[a] = now;
         lastAction = Store.PFX[a] + ":leave";
+        handler.removeCallbacks(shelfTimeout);
+        handler.removeCallbacks(shelfCheck);
         handler.removeCallbacks(recheck);
         handler.removeCallbacks(flusher);
         idle(now);
@@ -584,16 +627,27 @@ public final class GuardService extends AccessibilityService {
 
     // ---- feeds ----
 
-    /** A tap/selection in the app: remember taps on the Reels/Shorts bottom tab. */
-    private void onClick(int a, AccessibilityNodeInfo root, AccessibilityNodeInfo src) {
+    /** A tap/selection in the app: remember taps on the Reels/Shorts bottom tab and in-app YouTube content clicks. */
+    private void onClick(int a, AccessibilityNodeInfo root, AccessibilityNodeInfo src, boolean userClick) {
         if (root == null || src == null) return;
-        if (!Rules.inBottomBar(root, src)) return;
-        AccessibilityNodeInfo tab = a == IG
-                ? Rules.tab(root, Rules.IG, Rules.IG_REELS_TAB_ID, Rules.IG_REELS_TAB_LABEL)
-                : Rules.tab(root, Rules.YT, null, Rules.YT_SHORTS_TAB_LABEL);
-        if (tab != null && Rules.same(src, tab)) {
-            tabTapped = true;
-            linkOpen = false;
+        if (Rules.inBottomBar(root, src)) {
+            AccessibilityNodeInfo tab = a == IG
+                    ? Rules.tab(root, Rules.IG, Rules.IG_REELS_TAB_ID, Rules.IG_REELS_TAB_LABEL)
+                    : Rules.tab(root, Rules.YT, null, Rules.YT_SHORTS_TAB_LABEL);
+            if (tab != null && Rules.same(src, tab)) {
+                tabTapped = true;
+                linkOpen = false;
+            }
+            return;
+        }
+        // Only count real user clicks (never TYPE_VIEW_SELECTED) outside our own shelf menu clicks.
+        if (userClick && a == YT && shelfState == SHELF_IDLE
+                && System.currentTimeMillis() - shelfLastClickAt > 1200) {
+            AccessibilityNodeInfo pager = Rules.byId(root, Rules.YT, Rules.YT_SHORTS_PAGER_ID);
+            if (pager == null || !Rules.isFullScreen(root, pager)) {
+                inAppTap = true;
+                linkOpen = false;
+            }
         }
     }
 
@@ -666,6 +720,12 @@ public final class GuardService extends AccessibilityService {
     }
 
     private void youtube(AccessibilityNodeInfo root, long now) {
+        if (shelfState == SHELF_WAIT_MENU) {
+            if (handleShelfMenu(root, now)) return;
+            if (now - shelfMenuOpenedAt < SHELF_MENU_TIMEOUT_MS) return;
+            onShelfTimeout();
+            return;
+        }
         int tab = Rules.tabState(root, Rules.YT, null, Rules.YT_SHORTS_TAB_LABEL);
         lastYtTab = tab == Rules.SELECTED ? "SELECTED" : tab == Rules.VISIBLE ? "VISIBLE" : "ABSENT";
         boolean blockTab = onFeedTab(tab, now);
@@ -681,8 +741,143 @@ public final class GuardService extends AccessibilityService {
             }
             return;
         }
-        if (ytSwipe || (linkOpen && ytShorts)) guardPager(YT, root, Rules.YT, Rules.YT_SHORTS_PAGER_ID, now);
-        else { pageBase = 0; scrollBase = 0; lastYtPager = "off"; }
+
+        int homeTab = (tab == Rules.VISIBLE)
+                ? Rules.tabState(root, Rules.YT, null, Rules.YT_HOME_TAB_LABEL)
+                : Rules.ABSENT;
+        String matched = Rules.matchedId(root, Rules.YT, Rules.YT_SHORTS_PAGER_ID);
+        AccessibilityNodeInfo pager = matched == null ? null : Rules.byId(root, Rules.YT, new String[]{matched});
+        boolean inPlayer = pager != null && homeTab != Rules.SELECTED && Rules.isFullScreen(root, pager);
+        if (inPlayer) {
+            lastYtPager = matched;
+            boolean fromInside = sawNormal || inAppTap || tabTapped
+                    || (!linkOpen && now - enteredAt >= LINK_WINDOW_MS);
+            if (!fromInside && !linkOpen) {
+                linkOpen = true;
+                lastYtLinkOpen = true;
+                pageBase = 0;
+                scrollBase = 0;
+                settleUntil = now + SETTLE_MS;
+            }
+            if (ytInAppShorts && fromInside && tab != Rules.SELECTED) {
+                pageBase = 0;
+                scrollBase = 0;
+                if (ready(now)) {
+                    lastAction = "yt:inapp->back";
+                    performGlobalAction(GLOBAL_ACTION_BACK);
+                }
+                return;
+            }
+            if (ytSwipe || (linkOpen && ytShorts)) {
+                guardPagerNode(YT, pager, Rules.YT, now);
+            } else {
+                pageBase = 0;
+                scrollBase = 0;
+            }
+            return;
+        }
+
+        pageBase = 0;
+        scrollBase = 0;
+        lastYtPager = (ytSwipe || (linkOpen && ytShorts)) ? (matched != null ? matched : "yok") : "off";
+        if (!ytHomeShorts) {
+            lastYtShelf = "kapalı";
+            return;
+        }
+        if (homeTab == Rules.SELECTED) maybeHideShortsShelf(root, now);
+    }
+
+    private void onShelfCheck() {
+        if (fg != YT || !master[YT] || !ytHomeShorts) return;
+        long now = System.currentTimeMillis();
+        AccessibilityNodeInfo root = foreground(YT, null);
+        if (root == null) return;
+        if (gate(YT, now) != ALLOW) return;
+        youtube(root, now);
+    }
+
+    private void maybeHideShortsShelf(AccessibilityNodeInfo root, long now) {
+        if (shelfSessionFailed || shelfDoneCount >= SHELF_MAX_PER_SESSION) return;
+        if (now < shelfNextTryAt || now - lastYtScrollAt < SHELF_AFTER_SCROLL_MS) return;
+        String[] stArr = new String[1];
+        Rules.ShelfAction action = Rules.findShortsShelfAction(root, stArr);
+        if (action == null) {
+            if (shelfDoneCount == 0 && stArr[0] != null) lastYtShelf = stArr[0];
+            return;
+        }
+        if (!ready(now)) return;
+        if (!Rules.click(action.node)) return;
+        shelfLastClickAt = now;
+        if (action.directHide) {
+            shelfDoneCount++;
+            shelfNextTryAt = now + SHELF_AFTER_OK_MS;
+            lastYtShelf = "gizlendi (#" + shelfDoneCount + ")";
+            lastAction = "yt:shelf->hide";
+        } else {
+            shelfState = SHELF_WAIT_MENU;
+            shelfMenuOpenedAt = now;
+            lastYtShelf = "menü açıldı (" + stArr[0] + ")";
+            lastAction = "yt:shelf->menu";
+            handler.removeCallbacks(shelfTimeout);
+            handler.postDelayed(shelfTimeout, SHELF_MENU_TIMEOUT_MS);
+        }
+    }
+
+    private boolean handleShelfMenu(AccessibilityNodeInfo root, long now) {
+        AccessibilityNodeInfo item = Rules.findFewerShortsItem(ytWindows(root));
+        if (item == null || !Rules.click(item)) return false;
+        handler.removeCallbacks(shelfTimeout);
+        shelfState = SHELF_IDLE;
+        shelfLastClickAt = now;
+        shelfDoneCount++;
+        shelfNextTryAt = now + SHELF_AFTER_OK_MS;
+        lastYtShelf = "gizlendi (#" + shelfDoneCount + ")";
+        lastAction = "yt:shelf->fewer";
+        return true;
+    }
+
+    private void onShelfTimeout() {
+        if (shelfState != SHELF_WAIT_MENU) return;
+        shelfState = SHELF_IDLE;
+        shelfSessionFailed = true;
+        lastYtShelf = "menüde bulunamadı";
+        lastAction = "yt:shelf->timeout";
+        if (fg != YT) return;
+        // Close a lingering bottom-sheet menu if it still appears open.
+        List<AccessibilityNodeInfo> wins = ytWindows(null);
+        boolean menuOpen = wins.size() > 1;
+        if (!menuOpen && !wins.isEmpty()) {
+            menuOpen = Rules.tabState(wins.get(0), Rules.YT, null, Rules.YT_SHORTS_TAB_LABEL) == Rules.ABSENT;
+        }
+        if (menuOpen) {
+            lastAct = System.currentTimeMillis();
+            performGlobalAction(GLOBAL_ACTION_BACK);
+        }
+    }
+
+    /** Collects deduplicated YouTube application window roots (so bottom-sheet dialogs are searched too). */
+    private List<AccessibilityNodeInfo> ytWindows(AccessibilityNodeInfo primary) {
+        java.util.ArrayList<AccessibilityNodeInfo> out = new java.util.ArrayList<>();
+        if (primary != null && Rules.YT.contentEquals(primary.getPackageName())) out.add(primary);
+        try {
+            AccessibilityNodeInfo active = getRootInActiveWindow();
+            if (active != null && Rules.YT.contentEquals(active.getPackageName()) && !out.contains(active)) {
+                out.add(active);
+            }
+        } catch (Throwable ignored) {}
+        try {
+            List<AccessibilityWindowInfo> wins = getWindows();
+            if (wins != null) {
+                for (AccessibilityWindowInfo w : wins) {
+                    if (w == null || w.getType() != AccessibilityWindowInfo.TYPE_APPLICATION) continue;
+                    AccessibilityNodeInfo r = w.getRoot();
+                    if (r != null && Rules.YT.contentEquals(r.getPackageName()) && !out.contains(r)) {
+                        out.add(r);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return out;
     }
 
     private boolean ready(long now) {
@@ -701,6 +896,10 @@ public final class GuardService extends AccessibilityService {
             scrollBase = 0;
             return;
         }
+        guardPagerNode(a, pager, pkg, now);
+    }
+
+    private void guardPagerNode(int a, AccessibilityNodeInfo pager, String pkg, long now) {
         int key = Rules.pageKey(pager, pkg);
         if (a == YT) lastYtPageKey = key;
         if (key == 0) return;

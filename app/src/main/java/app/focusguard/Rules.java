@@ -40,6 +40,17 @@ final class Rules {
             "reel_channel_bar",
             "reel_player_header"
     };
+    /** Normalized (normTr) substrings matching the Shorts shelf "⋮" menu button. */
+    static final String[] YT_SHELF_MENU_DESC = {
+            "diğer seçenek", "diger secenek", "daha fazla seçenek", "daha fazla secenek",
+            "seçenek", "secenek", "işlem menü", "islem menu", "menü", "menu",
+            "more option", "more action", "action menu", "option"
+    };
+    /** Normalized (normTr) substrings matching a direct hide/close button on the Shorts shelf header. */
+    static final String[] YT_SHELF_HIDE_DESC = {
+            "kapat", "gizle", "daha az", "ilgilenmiyorum",
+            "close", "hide", "dismiss", "not interested", "fewer"
+    };
 
     /** Bottom-bar labels are only accepted below this fraction of the window height. */
     static final float BOTTOM_BAR_FROM = 0.78f;
@@ -279,6 +290,312 @@ final class Rules {
         if (cs == null) return null;
         String s = cs.toString().trim();
         if (s.length() >= 3 && s.charAt(0) == '@' && !s.contains(" ")) return s;
+        return null;
+    }
+
+    /** Turkish-safe lowercase normalization (handles İ, I, ı and combining dot). */
+    private static String normTr(CharSequence cs) {
+        if (cs == null) return "";
+        return cs.toString()
+                .replace('\u0130', 'i')
+                .replace('I', 'i')
+                .replace('\u0131', 'i')
+                .toLowerCase(java.util.Locale.ROOT)
+                .replace("\u0307", "")
+                .trim();
+    }
+
+    /** True if the node covers most of the window (avoids mistaking a feed shelf for the full-screen player). */
+    static boolean isFullScreen(AccessibilityNodeInfo root, AccessibilityNodeInfo node) {
+        if (root == null || node == null) return false;
+        Rect rb = new Rect(), nb = new Rect();
+        root.getBoundsInScreen(rb);
+        node.getBoundsInScreen(nb);
+        return rb.width() > 0 && rb.height() > 0 && !nb.isEmpty()
+                && nb.width() * 100L >= rb.width() * 75L
+                && nb.height() * 100L >= rb.height() * 50L;
+    }
+
+    /** Header action button on a YouTube Home Shorts shelf ("⋮" menu or direct hide/close button). */
+    static final class ShelfAction {
+        final AccessibilityNodeInfo node;
+        final boolean directHide;
+
+        ShelfAction(AccessibilityNodeInfo node, boolean directHide) {
+            this.node = node;
+            this.directHide = directHide;
+        }
+    }
+
+    /**
+     * Locates a Shorts shelf header on YouTube Home and returns its right-edge action button.
+     * Sets outStatus[0] (when non-empty) to a short Turkish diagnostic string.
+     */
+    static ShelfAction findShortsShelfAction(AccessibilityNodeInfo root, String[] outStatus) {
+        if (root == null) {
+            setStatus(outStatus, "pencere yok");
+            return null;
+        }
+        Rect rb = new Rect();
+        root.getBoundsInScreen(rb);
+        if (rb.width() <= 0 || rb.height() <= 0) {
+            setStatus(outStatus, "boyut yok");
+            return null;
+        }
+
+        int minTop = rb.top + (int) (rb.height() * 0.05f);
+        int maxBottom = rb.top + (int) (rb.height() * BOTTOM_BAR_FROM);
+        int headerMaxLeft = rb.left + (int) (rb.width() * 0.40f);
+        int headerMaxRight = rb.left + (int) (rb.width() * 0.70f);
+        int btnMinCenterX = rb.left + (int) (rb.width() * 0.72f);
+        int rowTol = Math.max((int) (rb.height() * 0.04f), 48);
+        int maxBtnW = (int) (rb.width() * 0.22f);
+        int maxBtnH = (int) (rb.height() * 0.10f);
+
+        java.util.ArrayList<AccessibilityNodeInfo> headers = new java.util.ArrayList<>();
+        Rect hb = new Rect();
+        List<AccessibilityNodeInfo> found = root.findAccessibilityNodeInfosByText("Shorts");
+        if (found != null) {
+            for (AccessibilityNodeInfo h : found) {
+                if (isShortsHeader(h, rb, minTop, maxBottom, headerMaxLeft, headerMaxRight, hb)) {
+                    headers.add(h);
+                }
+            }
+        }
+        if (headers.isEmpty()) {
+            // Fallback BFS for contentDescription-only Litho headers missed by findAccessibilityNodeInfosByText.
+            java.util.ArrayDeque<AccessibilityNodeInfo> q = new java.util.ArrayDeque<>();
+            q.add(root);
+            int seen = 0;
+            while (!q.isEmpty() && seen++ < 150) {
+                AccessibilityNodeInfo n = q.poll();
+                if (n == null) continue;
+                if (isShortsHeader(n, rb, minTop, maxBottom, headerMaxLeft, headerMaxRight, hb)) {
+                    headers.add(n);
+                    if (headers.size() >= 3) break;
+                }
+                int cnt = Math.min(n.getChildCount(), 16);
+                for (int i = 0; i < cnt; i++) {
+                    AccessibilityNodeInfo c = n.getChild(i);
+                    if (c != null) q.add(c);
+                }
+            }
+        }
+
+        boolean sawHeader = !headers.isEmpty();
+        ShelfAction directHideCandidate = null;
+        ShelfAction fallbackMenuCandidate = null;
+        Rect ancRect = new Rect();
+
+        for (AccessibilityNodeInfo h : headers) {
+            h.getBoundsInScreen(hb);
+            AccessibilityNodeInfo container = h.getParent();
+            for (int depth = 0; depth < 6 && container != null; depth++, container = container.getParent()) {
+                container.getBoundsInScreen(ancRect);
+                if (ancRect.width() * 100L >= rb.width() * 80L) break;
+            }
+            if (container == null) continue;
+
+            ShelfAction[] foundCand = new ShelfAction[2]; // [0]=directHide, [1]=fallbackMenu
+            ShelfAction exact = scanShelfButtons(container, h, hb, rb, minTop, maxBottom, btnMinCenterX,
+                    rowTol, maxBtnW, maxBtnH, foundCand);
+            if (exact != null) {
+                setStatus(outStatus, "⋮");
+                return exact;
+            }
+            if (foundCand[0] == null && foundCand[1] == null
+                    && ancRect.height() * 100L <= rb.height() * 85L && container.getParent() != null) {
+                exact = scanShelfButtons(container.getParent(), h, hb, rb, minTop, maxBottom, btnMinCenterX,
+                        rowTol, maxBtnW, maxBtnH, foundCand);
+                if (exact != null) {
+                    setStatus(outStatus, "⋮");
+                    return exact;
+                }
+            }
+            if (directHideCandidate == null && foundCand[0] != null) directHideCandidate = foundCand[0];
+            if (fallbackMenuCandidate == null && foundCand[1] != null) fallbackMenuCandidate = foundCand[1];
+        }
+
+        if (directHideCandidate != null) {
+            setStatus(outStatus, "direkt gizle");
+            return directHideCandidate;
+        }
+        if (fallbackMenuCandidate != null) {
+            setStatus(outStatus, "⋮ konum");
+            return fallbackMenuCandidate;
+        }
+        setStatus(outStatus, sawHeader ? "başlık var, ⋮ yok" : "raf yok");
+        return null;
+    }
+
+    private static void setStatus(String[] outStatus, String msg) {
+        if (outStatus != null && outStatus.length > 0) outStatus[0] = msg;
+    }
+
+    private static boolean isShortsHeader(AccessibilityNodeInfo h, Rect rb, int minTop, int maxBottom,
+                                          int headerMaxLeft, int headerMaxRight, Rect outHb) {
+        if (h == null || !h.isVisibleToUser()) return false;
+        if (!matchesLabel(h.getText(), "Shorts") && !matchesLabel(h.getContentDescription(), "Shorts")) return false;
+        h.getBoundsInScreen(outHb);
+        if (outHb.isEmpty()) return false;
+        if (outHb.top < minTop || outHb.bottom > maxBottom) return false;
+        if (outHb.left > headerMaxLeft || outHb.right > headerMaxRight) return false;
+        if (isNodeSelected(h)) return false;
+        return !inFilterChipBar(h, rb);
+    }
+
+    /** Excludes horizontal filter-chip rows (e.g. "Tümü / Shorts / Müzik"). */
+    private static boolean inFilterChipBar(AccessibilityNodeInfo h, Rect rb) {
+        boolean chipClickable = h.isClickable();
+        if (!chipClickable) {
+            AccessibilityNodeInfo dp = h.getParent();
+            chipClickable = dp != null && dp.isClickable();
+        }
+        if (!chipClickable) return false;
+        Rect ab = new Rect();
+        AccessibilityNodeInfo p = h.getParent();
+        for (int i = 0; i < 3 && p != null; i++, p = p.getParent()) {
+            if (!p.isScrollable()) continue;
+            p.getBoundsInScreen(ab);
+            if (ab.width() * 100L > rb.width() * 70L && ab.height() * 100L < rb.height() * 10L) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static ShelfAction scanShelfButtons(AccessibilityNodeInfo container, AccessibilityNodeInfo header,
+                                                Rect hb, Rect rb, int minTop, int maxBottom, int btnMinCenterX,
+                                                int rowTol, int maxBtnW, int maxBtnH, ShelfAction[] outCandidates) {
+        int tol = Math.max(rowTol, hb.height());
+        int fallbackMinCenterX = rb.left + (int) (rb.width() * 0.82f);
+        int fallbackMaxW = (int) (rb.width() * 0.16f);
+        int fallbackMaxH = (int) (rb.height() * 0.08f);
+
+        java.util.ArrayDeque<AccessibilityNodeInfo> q = new java.util.ArrayDeque<>();
+        q.add(container);
+        Rect nb = new Rect();
+        int seen = 0;
+        while (!q.isEmpty() && seen++ < 60) {
+            AccessibilityNodeInfo n = q.poll();
+            if (n == null) continue;
+            if (n != header && n.isVisibleToUser()) {
+                n.getBoundsInScreen(nb);
+                if (!nb.isEmpty()
+                        && nb.top >= minTop && nb.bottom <= maxBottom
+                        && nb.centerX() >= btnMinCenterX
+                        && nb.left >= hb.right
+                        && Math.abs(nb.centerY() - hb.centerY()) <= tol
+                        && nb.width() <= maxBtnW && nb.height() <= maxBtnH) {
+                    AccessibilityNodeInfo target = clickableCompact(n, maxBtnW, maxBtnH, 2);
+                    if (target != null) {
+                        String desc = normTr(n.getContentDescription());
+                        String txt = normTr(n.getText());
+                        if (desc.isEmpty() && target != n) desc = normTr(target.getContentDescription());
+                        if (containsAny(desc, YT_SHELF_MENU_DESC) || containsAny(txt, YT_SHELF_MENU_DESC)) {
+                            return new ShelfAction(target, false);
+                        }
+                        if (outCandidates[0] == null
+                                && (containsAny(desc, YT_SHELF_HIDE_DESC) || containsAny(txt, YT_SHELF_HIDE_DESC))) {
+                            outCandidates[0] = new ShelfAction(target, true);
+                        } else if (outCandidates[1] == null
+                                && txt.isEmpty()
+                                && nb.centerX() >= fallbackMinCenterX
+                                && nb.width() <= fallbackMaxW && nb.height() <= fallbackMaxH) {
+                            outCandidates[1] = new ShelfAction(target, false);
+                        }
+                    }
+                }
+            }
+            int cnt = Math.min(n.getChildCount(), 16);
+            for (int i = 0; i < cnt; i++) {
+                AccessibilityNodeInfo c = n.getChild(i);
+                if (c != null) q.add(c);
+            }
+        }
+        return null;
+    }
+
+    private static boolean containsAny(String haystack, String[] needles) {
+        if (haystack.isEmpty()) return false;
+        for (String needle : needles) {
+            if (haystack.contains(needle)) return true;
+        }
+        return false;
+    }
+
+    private static AccessibilityNodeInfo clickableCompact(AccessibilityNodeInfo n, int maxW, int maxH, int maxDepth) {
+        Rect b = new Rect();
+        AccessibilityNodeInfo cur = n;
+        for (int i = 0; i <= maxDepth && cur != null; i++, cur = cur.getParent()) {
+            if (!cur.isClickable()) continue;
+            cur.getBoundsInScreen(b);
+            if (!b.isEmpty() && b.width() <= maxW && b.height() <= maxH) return cur;
+            return null;
+        }
+        return null;
+    }
+
+    /** Finds the clickable "Daha az Shorts göster" / "Show fewer Shorts" item across open YouTube windows. */
+    static AccessibilityNodeInfo findFewerShortsItem(List<AccessibilityNodeInfo> roots) {
+        if (roots == null) return null;
+        for (AccessibilityNodeInfo root : roots) {
+            if (root == null) continue;
+            List<AccessibilityNodeInfo> found = root.findAccessibilityNodeInfosByText("Shorts");
+            if (found != null) {
+                for (AccessibilityNodeInfo n : found) {
+                    if (n == null || !n.isVisibleToUser()) continue;
+                    if (matchesFewerShorts(n.getText()) || matchesFewerShorts(n.getContentDescription())) {
+                        AccessibilityNodeInfo click = clickableAncestor(n, 4);
+                        if (click != null) return click;
+                    }
+                }
+            }
+            // Fallback bounded BFS for items like "30 gün boyunca gizle" or Litho nodes missed by text search.
+            java.util.ArrayDeque<AccessibilityNodeInfo> q = new java.util.ArrayDeque<>();
+            q.add(root);
+            int seen = 0;
+            while (!q.isEmpty() && seen++ < 150) {
+                AccessibilityNodeInfo n = q.poll();
+                if (n == null) continue;
+                if (n.isVisibleToUser()
+                        && (matchesFewerShorts(n.getText()) || matchesFewerShorts(n.getContentDescription()))) {
+                    AccessibilityNodeInfo click = clickableAncestor(n, 4);
+                    if (click != null) return click;
+                }
+                int cnt = Math.min(n.getChildCount(), 16);
+                for (int i = 0; i < cnt; i++) {
+                    AccessibilityNodeInfo c = n.getChild(i);
+                    if (c != null) q.add(c);
+                }
+            }
+        }
+        return null;
+    }
+
+    private static boolean matchesFewerShorts(CharSequence cs) {
+        String s = normTr(cs);
+        if (s.isEmpty() || s.length() > 80) return false;
+        if (s.contains("gösterilecek") || s.contains("gosterilecek")
+                || s.contains("will show") || s.contains("we'll show")
+                || s.contains("geri al") || s.contains("undo")) {
+            return false;
+        }
+        if ((s.contains("shorts") || s.contains("short"))
+                && (s.contains("daha az") || s.contains("gizle")
+                || s.contains("gösterme") || s.contains("gosterme")
+                || s.contains("fewer") || s.contains("less") || s.contains("hide"))) {
+            return true;
+        }
+        return ((s.contains("30 gün") || s.contains("30 gun")) && s.contains("gizle"))
+                || (s.contains("30 days") && s.contains("hide"));
+    }
+
+    private static AccessibilityNodeInfo clickableAncestor(AccessibilityNodeInfo n, int maxDepth) {
+        AccessibilityNodeInfo cur = n;
+        for (int i = 0; i <= maxDepth && cur != null; i++, cur = cur.getParent()) {
+            if (cur.isClickable()) return cur;
+        }
         return null;
     }
 }

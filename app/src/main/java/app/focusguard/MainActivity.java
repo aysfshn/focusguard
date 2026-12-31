@@ -45,6 +45,13 @@ public final class MainActivity extends Activity {
             + "Sana gönderilen bir bağlantıdan (ör. WhatsApp) açılan video izlenebilir; sonrakine kaydırınca kapanır.";
     private static final String HELP_SWIPE = "Sana gönderilen ya da kendin açtığın videoyu izleyebilirsin. "
             + "Bir sonrakine kaydırdığın anda oynatıcı kapanır; böylece akışa kapılmazsın.";
+    private static final String HELP_YT_HOME_SHORTS = "YouTube ana sayfasında bir Shorts rafı göründüğünde "
+            + "sağ üstteki ⋮ menüsüne basıp \"Daha az Shorts göster\" seçeneğini otomatik tıklar. "
+            + "İşlem sırasında alt menü çok kısa görünüp kapanabilir.\n\n"
+            + "Seçenek menüde bulunamazsa döngüye girmemek için o oturumda tekrar denemez.";
+    private static final String HELP_YT_INAPP_SHORTS = "YouTube içinden (Ana Sayfa, Arama, Abonelikler vb.) "
+            + "tıklanan her Short oynatıcıyı anında kapatır; tek bir Short bile açılmaz.\n\n"
+            + "Dışarıdan (ör. WhatsApp) paylaşılan bağlantıdan açılan 1 Short'a izin verilmeye devam edilir.";
     private static final String HELP_BREAK = "Uygulamayı belirlediğin süre kadar kullanınca seni ana ekrana atar ve "
             + "mola bitene kadar uygulamayı açtırmaz.\n\nUygulamadan en az mola süresi kadar uzak kalırsan sayaç sıfırlanır.\n\n"
             + "Ekrandaki yuvarlak sayaç kalan süreyi gösterir: sürükleyip kenara taşıyabilir, alttaki ✕ üzerine bırakarak gizleyebilirsin.";
@@ -101,6 +108,8 @@ public final class MainActivity extends Activity {
         }));
         box.addView(card(1, new String[][]{
                 {"yt_shorts", "Shorts sekmesini kapat"},
+                {"yt_home_shorts", "Ana ekranda Shorts rafını gizle"},
+                {"yt_inapp_shorts", "YouTube içinden Short açmayı engelle"},
                 {"yt_swipe", "Short'ta sonrakine kaydırmayı engelle"},
         }));
 
@@ -333,7 +342,10 @@ public final class MainActivity extends Activity {
         sub.addView(freeInfo[a]);
 
         for (String[] it : items) {
-            sub.addView(toggle(it[1], it[0], null, 15, null, null, it[0].endsWith("_swipe") ? HELP_SWIPE : HELP_TAB, true));
+            String help = it[0].equals("yt_home_shorts") ? HELP_YT_HOME_SHORTS
+                    : it[0].equals("yt_inapp_shorts") ? HELP_YT_INAPP_SHORTS
+                    : it[0].endsWith("_swipe") ? HELP_SWIPE : HELP_TAB;
+            sub.addView(toggle(it[1], it[0], null, 15, null, null, help, true));
         }
 
         sub.addView(toggle("Zorunlu mola", p + "_break", null, 15, sync, brk, HELP_BREAK, true));
