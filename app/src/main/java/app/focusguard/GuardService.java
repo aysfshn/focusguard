@@ -1,21 +1,25 @@
 package app.focusguard;
 
 import android.accessibilityservice.AccessibilityService;
-import android.accessibilityservice.AccessibilityServiceInfo;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.graphics.Rect;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.util.DisplayMetrics;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityWindowInfo;
+
+import java.util.List;
 
 /**
- * Event-driven guard for Instagram/YouTube. No polling: it reacts to accessibility events of the two apps
- * and uses a single one-shot timer for the next deadline (break, goal, free-mode end).
+ * Event-driven guard for Instagram/YouTube. No background polling when idle: it reacts to accessibility events
+ * of the two apps and uses one-shot timers for deadlines and periodic foreground screen-time flushes.
  *
  * Per app, in priority order:
  *   1. free mode  – "give me N minutes": everything in that app is allowed until it ends
@@ -28,21 +32,59 @@ public final class GuardService extends AccessibilityService {
 
     private static final int IG = 0, YT = 1;
     private static final int ALLOW = 1, ALLOW_ALL = 2, BLOCK = 0;
-    private static final long ACT_GAP_MS = 800;   // min gap between redirects
+    private static final long ACT_GAP_MS = 800;    // min gap between redirects
     private static final long KICK_GAP_MS = 500;
     private static final long GATE_GAP_MS = 1500;
+    private static final long FLUSH_MS = 15000;    // persist foreground screen time periodically
     /**
-     * Fallback only (phones that do not report taps): a Reels/Shorts tab that is already selected within this
-     * window after the app came to the front is treated as opened from a shared link.
+     * A shared link (WhatsApp etc.) opens YouTube/Instagram straight into Shorts/Reels within this window
+     * after the app came to the front without having browsed a normal tab first.
      */
-    private static final long LINK_WINDOW_MS = 5000;
+    private static final long LINK_WINDOW_MS = 3500;
+    /** After spending at least this long on a non-Shorts/Reels tab, tapping the tab is never a shared link. */
+    private static final long WARM_NORMAL_MS = 1000;
     /**
      * After the app comes to the front (or a link opens a video) the player may first show the video that was
      * there before and only then the new one. During this time the "first video" is not fixed yet,
      * so that switch is not mistaken for a swipe.
      */
     private static final long SETTLE_MS = 2000;
-    private static final int MAX_ERRORS = 3;
+
+    // live in-process status & non-personal diagnostics (read by MainActivity)
+    static volatile boolean running;
+    static volatile long connectedAt;
+    static volatile long lastEventAt;
+    static volatile String lastEventPkg = "-";
+    static volatile String lastRootMode = "-";
+    static volatile int liveFg = -1;
+    static volatile long liveFgSince;
+    static volatile String lastYtTab = "-";
+    static volatile String lastYtPager = "-";
+    static volatile int lastYtPageKey;
+    static volatile boolean lastYtLinkOpen, lastYtSawNormal;
+    static volatile String lastAction = "-";
+    static volatile int errorCount;
+    static volatile String lastError = "-";
+
+    static long liveDelta(int a) {
+        return running && liveFg == a && liveFgSince > 0
+                ? Math.max(0, System.currentTimeMillis() - liveFgSince) : 0;
+    }
+
+    static String diagnostics() {
+        long now = System.currentTimeMillis();
+        String evAge = lastEventAt > 0 ? ((now - lastEventAt) / 1000) + " sn önce" : "hiç";
+        String connAge = connectedAt > 0 ? ((now - connectedAt) / 1000) + " sn önce" : "yok";
+        String fgName = liveFg == IG ? "ig" : liveFg == YT ? "yt" : "yok";
+        return "Servis bağlı: " + (running ? "EVET" : "HAYIR") + " (" + connAge + ")\n"
+                + "Aktif takip: " + fgName + " · pencere: " + lastRootMode + "\n"
+                + "Son olay: " + lastEventPkg + " (" + evAge + ")\n"
+                + "YouTube sekme: " + lastYtTab + " · pager: " + lastYtPager + "\n"
+                + "YouTube key: " + lastYtPageKey
+                + " · linkOpen=" + lastYtLinkOpen + " · sawNormal=" + lastYtSawNormal + "\n"
+                + "Son işlem: " + lastAction + "\n"
+                + "Hata: " + errorCount + (errorCount > 0 ? " (" + lastError + ")" : "");
+    }
 
     // settings
     private final boolean[] master = new boolean[2], brk = new boolean[2], goalOn = new boolean[2];
@@ -60,23 +102,25 @@ public final class GuardService extends AccessibilityService {
     private final long[] used = new long[2], leftAt = new long[2], breakUntil = new long[2];
     private long nextAt, popupEnd, lastKick, lastGate, lastAct, enteredAt;
     private long settleUntil;
-    private boolean linkOpen;   // feed tab reached without tapping it (shared link): one video may be watched
+    private boolean linkOpen;   // feed tab reached from an external shared link: one video may be watched
     private boolean tabTapped;  // the user tapped the Reels/Shorts tab: leave it
-    private final boolean[] clicksSeen = new boolean[2]; // this phone reports bottom-bar taps for the app
-    private int lastApp = -1, pageBase, errors;
-    private boolean wide, receiver;
+    private boolean sawNormal;  // user was browsing a normal tab (Home/etc.) before Shorts/Reels became selected
+    private int lastApp = -1, pageBase, scrollBase, pendingEnter = -1;
+    private boolean receiver;
 
     private SharedPreferences prefs, st;
     private Overlay overlay;
     private final Handler handler = new Handler(Looper.getMainLooper());
-    private final Runnable tick = () -> { try { onTick(); } catch (Throwable t) { fail(); } };
-    private final Runnable recheck = () -> { try { checkLeft(System.currentTimeMillis(), false); } catch (Throwable t) { fail(); } };
+    private final Runnable tick = () -> { try { onTick(); } catch (Throwable t) { recordError(t); } };
+    private final Runnable recheck = () -> { try { checkLeft(System.currentTimeMillis(), false); } catch (Throwable t) { recordError(t); } };
+    private final Runnable flusher = () -> { try { onFlush(); } catch (Throwable t) { recordError(t); } };
+    private final Runnable reenter = () -> { try { onReenter(); } catch (Throwable t) { recordError(t); } };
     private final SharedPreferences.OnSharedPreferenceChangeListener onSettings = (p, k) -> {
         try {
             loadSettings();
             reevaluate();
         } catch (Throwable t) {
-            fail();
+            recordError(t);
         }
     };
     private final SharedPreferences.OnSharedPreferenceChangeListener onState = (p, k) -> {
@@ -85,22 +129,24 @@ public final class GuardService extends AccessibilityService {
             loadState();
             reevaluate();
         } catch (Throwable t) {
-            fail();
+            recordError(t);
         }
     };
     private final BroadcastReceiver screenOff = new BroadcastReceiver() {
         @Override public void onReceive(Context c, Intent i) {
-            try { if (fg >= 0) leave(System.currentTimeMillis()); } catch (Throwable t) { fail(); }
+            try { if (fg >= 0) leave(System.currentTimeMillis()); } catch (Throwable t) { recordError(t); }
         }
     };
 
     @Override
     protected void onServiceConnected() {
         try {
+            running = true;
+            connectedAt = System.currentTimeMillis();
             prefs = getSharedPreferences(Store.SETTINGS, MODE_PRIVATE);
             st = getSharedPreferences(Store.STATE, MODE_PRIVATE);
             overlay = new Overlay(this, st);
-            overlay.onTap = () -> { try { offerEndFree(); } catch (Throwable t) { fail(); } };
+            overlay.onTap = () -> { try { offerEndFree(); } catch (Throwable t) { recordError(t); } };
             loadSettings();
             rollDay();
             loadState();
@@ -110,8 +156,9 @@ public final class GuardService extends AccessibilityService {
             if (Build.VERSION.SDK_INT >= 33) registerReceiver(screenOff, f, Context.RECEIVER_NOT_EXPORTED);
             else registerReceiver(screenOff, f);
             receiver = true;
+            lastAction = "connected";
         } catch (Throwable t) {
-            fail();
+            recordError(t);
         }
     }
 
@@ -138,7 +185,6 @@ public final class GuardService extends AccessibilityService {
 
     private void loadState() {
         for (int a = 0; a < 2; a++) {
-            clicksSeen[a] |= st.getBoolean("clicks_" + Store.PFX[a], false);
             freeUntil[a] = st.getLong("free_until_" + Store.PFX[a], 0);
             freeTotal[a] = st.getLong("free_total_" + Store.PFX[a], 0);
             grantUntil[a] = st.getLong("grant_" + Store.PFX[a], 0);
@@ -163,10 +209,11 @@ public final class GuardService extends AccessibilityService {
 
     @Override
     public void onAccessibilityEvent(AccessibilityEvent e) {
+        if (e == null) return;
         try {
             handle(e);
         } catch (Throwable t) {
-            fail();
+            recordError(t);
         }
     }
 
@@ -174,16 +221,30 @@ public final class GuardService extends AccessibilityService {
     public void onInterrupt() {}
 
     @Override
+    public boolean onUnbind(Intent intent) {
+        try { if (fg >= 0) leave(System.currentTimeMillis()); } catch (Throwable ignored) {}
+        running = false;
+        liveFg = -1;
+        cleanup();
+        return super.onUnbind(intent);
+    }
+
+    @Override
     public void onDestroy() {
+        try { if (fg >= 0) leave(System.currentTimeMillis()); } catch (Throwable ignored) {}
+        running = false;
+        liveFg = -1;
         cleanup();
         super.onDestroy();
     }
 
-    /** Fail-safe: after repeated errors turn the service off silently. */
-    private void fail() {
-        if (++errors < MAX_ERRORS) return;
-        cleanup();
-        try { disableSelf(); } catch (Throwable ignored) {}
+    /** Record runtime exceptions for diagnostics without silently disabling the service. */
+    private void recordError(Throwable t) {
+        errorCount++;
+        String msg = t == null ? "null" : t.getClass().getSimpleName()
+                + (t.getMessage() != null ? ": " + t.getMessage() : "");
+        if (msg.length() > 100) msg = msg.substring(0, 100);
+        lastError = msg;
     }
 
     private void cleanup() {
@@ -197,23 +258,36 @@ public final class GuardService extends AccessibilityService {
     }
 
     private void handle(AccessibilityEvent e) {
+        if (prefs == null || st == null || overlay == null) return;
         CharSequence p = e.getPackageName();
         if (p == null) return;
         int a = Rules.IG.contentEquals(p) ? IG : Rules.YT.contentEquals(p) ? YT : -1;
+        long now = System.currentTimeMillis();
+        lastEventAt = now;
+        lastEventPkg = a == IG ? "ig" : a == YT ? "yt" : "diğer";
+
         if (a < 0) {
-            // Other apps are only heard while a tracked app is in front: notice leaving it.
-            if (fg < 0) watchAll(false);
-            else if (e.getEventType() == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) checkLeft(System.currentTimeMillis(), true);
+            if (fg >= 0 && e.getEventType() == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+                checkLeft(now, true);
+            }
             return;
         }
         if (!master[a]) return;
+
         boolean feeds = a == IG ? (igReels || igSwipe) : (ytShorts || ytSwipe);
-        AccessibilityNodeInfo root = null;
-        if (fg != a || feeds) { // the window is only read when it is actually needed
-            root = foreground(a);
-            if (root == null) return;
+        AccessibilityNodeInfo root = foreground(a, e);
+        if (root == null) {
+            // Slow HyperOS app-launch animation: retry once shortly if we haven't entered yet.
+            if (fg != a && e.getEventType() == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+                pendingEnter = a;
+                handler.removeCallbacks(reenter);
+                handler.postDelayed(reenter, 400);
+            }
+            return;
         }
-        long now = System.currentTimeMillis();
+        pendingEnter = -1;
+        handler.removeCallbacks(reenter);
+
         if (fg != a) {
             if (fg >= 0) leave(now);
             enter(a, now);
@@ -221,17 +295,95 @@ public final class GuardService extends AccessibilityService {
         if (a != lastApp) {
             lastApp = a;
             pageBase = 0;
+            scrollBase = 0;
         }
-        if (feeds && e.getEventType() == AccessibilityEvent.TYPE_VIEW_CLICKED) onClick(a, root, e.getSource());
+        int type = e.getEventType();
+        if (feeds && (type == AccessibilityEvent.TYPE_VIEW_CLICKED || type == AccessibilityEvent.TYPE_VIEW_SELECTED)) {
+            onClick(a, root, e.getSource());
+        }
         if (gate(a, now) != ALLOW || !feeds) return;
+        if (type == AccessibilityEvent.TYPE_VIEW_SCROLLED && onScroll(a, e, now)) return;
         if (a == IG) instagram(root, now); else youtube(root, now);
     }
 
-    /** Root of the active window if it belongs to the app, else null. */
-    private AccessibilityNodeInfo foreground(int a) {
-        AccessibilityNodeInfo root = getRootInActiveWindow();
-        if (root == null || root.getPackageName() == null) return null;
-        return Store.PKG[a].contentEquals(root.getPackageName()) ? root : null;
+    private void onReenter() {
+        int a = pendingEnter;
+        pendingEnter = -1;
+        if (a < 0 || !master[a] || fg == a) return;
+        AccessibilityNodeInfo root = foreground(a, null);
+        if (root == null) return;
+        long now = System.currentTimeMillis();
+        if (fg >= 0) leave(now);
+        enter(a, now);
+        boolean feeds = a == IG ? (igReels || igSwipe) : (ytShorts || ytSwipe);
+        if (gate(a, now) == ALLOW && feeds) {
+            if (a == IG) instagram(root, now); else youtube(root, now);
+        }
+    }
+
+    /**
+     * Root window of the tracked app if it is currently visible in the foreground, else null.
+     * Falls back to getWindows() so HyperOS system overlays / HyperIsland / IME / FocusGuard's own dial
+     * do not hide YouTube/Instagram from the service, while still ignoring small PiP windows.
+     */
+    private AccessibilityNodeInfo foreground(int a, AccessibilityEvent e) {
+        String target = Store.PKG[a];
+        try {
+            AccessibilityNodeInfo root = getRootInActiveWindow();
+            if (root != null && target.contentEquals(root.getPackageName())) {
+                lastRootMode = "active";
+                return root;
+            }
+        } catch (Throwable ignored) {}
+
+        try {
+            List<AccessibilityWindowInfo> wins = getWindows();
+            if (wins != null && !wins.isEmpty()) {
+                DisplayMetrics dm = getResources().getDisplayMetrics();
+                long screenArea = Math.max(1L, (long) dm.widthPixels * dm.heightPixels);
+                Rect wb = new Rect();
+                AccessibilityNodeInfo targetLarge = null;
+                boolean otherFullActive = false;
+
+                for (AccessibilityWindowInfo w : wins) {
+                    if (w == null || w.getType() != AccessibilityWindowInfo.TYPE_APPLICATION) continue;
+                    AccessibilityNodeInfo r = w.getRoot();
+                    if (r == null || r.getPackageName() == null) continue;
+                    w.getBoundsInScreen(wb);
+                    long area = (long) Math.max(0, wb.width()) * Math.max(0, wb.height());
+                    if (target.contentEquals(r.getPackageName())) {
+                        if (w.isActive() || w.isFocused()) {
+                            lastRootMode = "win-active";
+                            return r;
+                        }
+                        if (area * 100L >= screenArea * 35L) {
+                            targetLarge = r;
+                        }
+                    } else if ((w.isActive() || w.isFocused()) && area * 100L >= screenArea * 60L) {
+                        otherFullActive = true;
+                    }
+                }
+                if (targetLarge != null && !otherFullActive) {
+                    lastRootMode = "windows";
+                    return targetLarge;
+                }
+            }
+        } catch (Throwable ignored) {}
+
+        if (e != null && target.contentEquals(e.getPackageName())) {
+            try {
+                AccessibilityNodeInfo n = e.getSource();
+                int guard = 0;
+                while (n != null && n.getParent() != null && guard++ < 40) n = n.getParent();
+                if (n != null && target.contentEquals(n.getPackageName())) {
+                    lastRootMode = "source";
+                    return n;
+                }
+            } catch (Throwable ignored) {}
+        }
+
+        lastRootMode = "none";
+        return null;
     }
 
     // ---- foreground tracking (screen time) ----
@@ -241,47 +393,69 @@ public final class GuardService extends AccessibilityService {
         // Staying away for at least one break length starts a fresh period.
         if (leftAt[a] != 0 && now - leftAt[a] >= breakMs[a]) used[a] = 0;
         fg = a;
-        fgSince = periodSince = enteredAt = now;
-        linkOpen = tabTapped = false;
+        liveFg = a;
+        fgSince = periodSince = enteredAt = liveFgSince = now;
+        linkOpen = tabTapped = sawNormal = false;
         pageBase = 0;
+        scrollBase = 0;
         settleUntil = now + SETTLE_MS;
+        lastAction = Store.PFX[a] + ":enter";
         overlay.restore();
-        watchAll(true);
+        handler.removeCallbacks(flusher);
+        handler.postDelayed(flusher, FLUSH_MS);
+    }
+
+    private void flushUsage(long now) {
+        int a = fg;
+        if (a < 0) return;
+        rollDay();
+        long delta = Math.max(0, now - fgSince);
+        if (delta > 0) {
+            usage[a] += delta;
+            fgSince = now;
+            liveFgSince = now;
+            st.edit().putLong("use_" + Store.PFX[a], usage[a]).apply();
+        }
+    }
+
+    private void onFlush() {
+        if (fg < 0) return;
+        long now = System.currentTimeMillis();
+        if (foreground(fg, null) == null) {
+            leave(now);
+            return;
+        }
+        flushUsage(now);
+        handler.removeCallbacks(flusher);
+        handler.postDelayed(flusher, FLUSH_MS);
     }
 
     private void leave(long now) {
         int a = fg;
         if (a < 0) return;
+        flushUsage(now);
         fg = -1;
+        liveFg = -1;
+        liveFgSince = 0;
         pageBase = 0;
-        usage[a] += Math.max(0, now - fgSince);
+        scrollBase = 0;
         used[a] += Math.max(0, now - periodSince);
         leftAt[a] = now;
-        st.edit().putLong("use_" + Store.PFX[a], usage[a]).apply();
+        lastAction = Store.PFX[a] + ":leave";
         handler.removeCallbacks(recheck);
-        watchAll(false);
+        handler.removeCallbacks(flusher);
         idle(now);
     }
 
     /** Another window appeared: did the user leave the tracked app? */
     private void checkLeft(long now, boolean retry) {
         if (fg < 0) return;
-        if (foreground(fg) == null) {
+        if (foreground(fg, null) == null) {
             leave(now);
         } else if (retry) { // window transition may not be finished yet
             handler.removeCallbacks(recheck);
             handler.postDelayed(recheck, 700);
         }
-    }
-
-    /** While a tracked app is in front, also listen to other apps (to notice leaving). */
-    private void watchAll(boolean on) {
-        if (wide == on) return;
-        AccessibilityServiceInfo i = getServiceInfo();
-        if (i == null) return;
-        i.packageNames = on ? null : Store.PKG;
-        setServiceInfo(i);
-        wide = on;
     }
 
     // ---- modes ----
@@ -343,7 +517,7 @@ public final class GuardService extends AccessibilityService {
             try {
                 Store.endFree(st, Store.PFX[a]);
             } catch (Throwable t) {
-                fail();
+                recordError(t);
             }
         });
     }
@@ -352,6 +526,7 @@ public final class GuardService extends AccessibilityService {
     private void kick(int a, long now, long end) {
         if (now - lastKick < KICK_GAP_MS) return;
         lastKick = now;
+        lastAction = Store.PFX[a] + ":break->home";
         performGlobalAction(GLOBAL_ACTION_HOME);
         if (popupEnd != end) {
             popupEnd = end;
@@ -365,6 +540,7 @@ public final class GuardService extends AccessibilityService {
     private void openGate(int a, long now) {
         if (now - lastGate < GATE_GAP_MS) return;
         lastGate = now;
+        lastAction = Store.PFX[a] + ":goal->gate";
         overlay.hide();
         startActivity(new Intent(this, GateActivity.class)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP)
@@ -402,19 +578,15 @@ public final class GuardService extends AccessibilityService {
         nextAt = 0;
         long now = System.currentTimeMillis();
         if (fg < 0) idle(now);
-        else if (foreground(fg) == null) leave(now);
+        else if (foreground(fg, null) == null) leave(now);
         else gate(fg, now);
     }
 
     // ---- feeds ----
 
-    /** A tap in the app: remember taps on the Reels/Shorts tab. */
+    /** A tap/selection in the app: remember taps on the Reels/Shorts bottom tab. */
     private void onClick(int a, AccessibilityNodeInfo root, AccessibilityNodeInfo src) {
         if (root == null || src == null) return;
-        if (!clicksSeen[a]) { // this phone reports taps for the app: remember it for good
-            clicksSeen[a] = true;
-            st.edit().putBoolean("clicks_" + Store.PFX[a], true).apply();
-        }
         if (!Rules.inBottomBar(root, src)) return;
         AccessibilityNodeInfo tab = a == IG
                 ? Rules.tab(root, Rules.IG, Rules.IG_REELS_TAB_ID, Rules.IG_REELS_TAB_LABEL)
@@ -425,22 +597,51 @@ public final class GuardService extends AccessibilityService {
         }
     }
 
+    /** Catches vertical pager swipes directly from RecyclerView/ViewPager scroll events. */
+    private boolean onScroll(int a, AccessibilityEvent e, long now) {
+        boolean guard = a == IG ? (igSwipe || (linkOpen && igReels)) : (ytSwipe || (linkOpen && ytShorts));
+        if (!guard) {
+            scrollBase = 0;
+            return false;
+        }
+        int from = e.getFromIndex();
+        if (from < 0) return false;
+        String pkg = Store.PKG[a];
+        String[] ids = a == IG ? Rules.IG_REEL_PAGER_ID : Rules.YT_SHORTS_PAGER_ID;
+        if (!Rules.isPager(e.getSource(), pkg, ids)) return false;
+        int idx = from + 1;
+        if (scrollBase == 0 || now < settleUntil) {
+            scrollBase = idx;
+            return false;
+        }
+        if (idx != scrollBase && ready(now)) {
+            pageBase = 0;
+            scrollBase = 0;
+            lastAction = Store.PFX[a] + ":scroll->back";
+            performGlobalAction(GLOBAL_ACTION_BACK);
+            return true;
+        }
+        return false;
+    }
+
     /**
      * True if the Reels/Shorts tab is selected and must be left.
-     * Only a tap on the tab is redirected. Reaching the tab any other way (a shared link, whether or not the app
-     * was already running) lets that one video play; swiping on is still blocked (linkOpen).
-     * If the phone does not report taps for this app, fall back to: selected right after the app came to the front.
+     * - If the user was already browsing a normal tab (sawNormal) or tapped the tab (tabTapped), always block.
+     * - Only if the app arrived directly on the Reels/Shorts tab within LINK_WINDOW_MS (shared link from
+     *   WhatsApp etc.), let that one video play (linkOpen = true); swiping on is still blocked.
      */
-    private boolean onFeedTab(int a, int state, long now) {
+    private boolean onFeedTab(int state, long now) {
         if (state == Rules.VISIBLE) {
             linkOpen = tabTapped = false;
+            if (now - enteredAt >= WARM_NORMAL_MS) sawNormal = true;
             return false;
         }
         if (state != Rules.SELECTED) return false;
-        if (tabTapped) return true;
-        if (!linkOpen && (clicksSeen[a] || now - enteredAt < LINK_WINDOW_MS)) {
+        if (tabTapped || sawNormal) return true;
+        if (!linkOpen && now - enteredAt < LINK_WINDOW_MS) {
             linkOpen = true;
-            pageBase = 0; // the video the link opened becomes the one that may be watched
+            pageBase = 0;
+            scrollBase = 0;
             settleUntil = now + SETTLE_MS;
         }
         return !linkOpen;
@@ -448,30 +649,40 @@ public final class GuardService extends AccessibilityService {
 
     private void instagram(AccessibilityNodeInfo root, long now) {
         int tab = Rules.tabState(root, Rules.IG, Rules.IG_REELS_TAB_ID, Rules.IG_REELS_TAB_LABEL);
-        if (onFeedTab(IG, tab, now)) {
+        if (onFeedTab(tab, now)) {
             pageBase = 0;
+            scrollBase = 0;
             if (igReels && ready(now)) {
                 AccessibilityNodeInfo home = Rules.byId(root, Rules.IG, Rules.IG_HOME_TAB_ID);
                 if (home == null) home = Rules.byLabel(root, Rules.IG_HOME_TAB_LABEL, true);
+                lastAction = "ig:tab->home";
                 if (home == null || !Rules.click(home)) performGlobalAction(GLOBAL_ACTION_BACK);
             }
             return;
         }
         // A reel opened from a link may be watched, but never turns into a feed while Reels blocking is on.
-        if (igSwipe || (linkOpen && igReels)) guardPager(root, Rules.IG, Rules.IG_REEL_PAGER_ID, now); else pageBase = 0;
+        if (igSwipe || (linkOpen && igReels)) guardPager(IG, root, Rules.IG, Rules.IG_REEL_PAGER_ID, now);
+        else { pageBase = 0; scrollBase = 0; }
     }
 
     private void youtube(AccessibilityNodeInfo root, long now) {
         int tab = Rules.tabState(root, Rules.YT, null, Rules.YT_SHORTS_TAB_LABEL);
-        if (onFeedTab(YT, tab, now)) {
+        lastYtTab = tab == Rules.SELECTED ? "SELECTED" : tab == Rules.VISIBLE ? "VISIBLE" : "ABSENT";
+        boolean blockTab = onFeedTab(tab, now);
+        lastYtLinkOpen = linkOpen;
+        lastYtSawNormal = sawNormal;
+        if (blockTab) {
             pageBase = 0;
+            scrollBase = 0;
             if (ytShorts && ready(now)) {
                 AccessibilityNodeInfo home = Rules.byLabel(root, Rules.YT_HOME_TAB_LABEL, true);
+                lastAction = "yt:tab->home";
                 if (home == null || !Rules.click(home)) performGlobalAction(GLOBAL_ACTION_BACK);
             }
             return;
         }
-        if (ytSwipe || (linkOpen && ytShorts)) guardPager(root, Rules.YT, Rules.YT_SHORTS_PAGER_ID, now); else pageBase = 0;
+        if (ytSwipe || (linkOpen && ytShorts)) guardPager(YT, root, Rules.YT, Rules.YT_SHORTS_PAGER_ID, now);
+        else { pageBase = 0; scrollBase = 0; lastYtPager = "off"; }
     }
 
     private boolean ready(long now) {
@@ -481,14 +692,26 @@ public final class GuardService extends AccessibilityService {
     }
 
     /** First item may be watched; moving to another item closes the viewer. */
-    private void guardPager(AccessibilityNodeInfo root, String pkg, String[] ids, long now) {
-        AccessibilityNodeInfo pager = Rules.byId(root, pkg, ids);
-        if (pager == null) { pageBase = 0; return; }
-        int key = Rules.pageKey(pager);
+    private void guardPager(int a, AccessibilityNodeInfo root, String pkg, String[] ids, long now) {
+        String matched = Rules.matchedId(root, pkg, ids);
+        AccessibilityNodeInfo pager = matched == null ? null : Rules.byId(root, pkg, new String[]{matched});
+        if (a == YT) lastYtPager = matched != null ? matched : "yok";
+        if (pager == null) {
+            pageBase = 0;
+            scrollBase = 0;
+            return;
+        }
+        int key = Rules.pageKey(pager, pkg);
+        if (a == YT) lastYtPageKey = key;
         if (key == 0) return;
-        if (pageBase == 0 || now < settleUntil) { pageBase = key; return; }
+        if (pageBase == 0 || now < settleUntil) {
+            pageBase = key;
+            return;
+        }
         if (key != pageBase && ready(now)) {
             pageBase = 0;
+            scrollBase = 0;
+            lastAction = Store.PFX[a] + ":swipe->back";
             performGlobalAction(GLOBAL_ACTION_BACK);
         }
     }

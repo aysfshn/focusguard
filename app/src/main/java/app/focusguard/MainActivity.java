@@ -113,6 +113,11 @@ public final class MainActivity extends Activity {
                 requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 1);
             }
         }, null, HELP_NOTIFY, false));
+        Button diag = Ui.pill(this, "Tanılama (servis durumu)", 0);
+        diag.setOnClickListener(v -> showDiagnostics());
+        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(WRAP, dp(42));
+        dlp.topMargin = dp(8);
+        general.addView(diag, dlp);
         box.addView(general);
 
         TextView tip = Ui.text(this, "İpucu: bir satırdaki ? işaretine dokunarak o ayarın ne yaptığını görebilirsin. "
@@ -145,9 +150,20 @@ public final class MainActivity extends Activity {
                     Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
             enabled = s != null && s.contains(getPackageName() + "/");
         } catch (Throwable ignored) {}
-        status.setText(enabled ? "● Aktif" : "● Kapalı — çalışması için erişilebilirlik iznini aç");
-        status.setTextColor(enabled ? Ui.GREEN : Ui.AMBER);
-        open.setVisibility(enabled ? View.GONE : View.VISIBLE);
+        boolean alive = GuardService.running;
+        if (!enabled) {
+            status.setText("● Kapalı — çalışması için erişilebilirlik iznini aç");
+            status.setTextColor(Ui.AMBER);
+            open.setVisibility(View.VISIBLE);
+        } else if (!alive) {
+            status.setText("● Servis sistem tarafından durduruldu — erişilebilirliği kapatıp aç");
+            status.setTextColor(Ui.RED);
+            open.setVisibility(View.VISIBLE);
+        } else {
+            status.setText("● Aktif");
+            status.setTextColor(Ui.GREEN);
+            open.setVisibility(View.GONE);
+        }
         refresh();
     }
 
@@ -170,7 +186,7 @@ public final class MainActivity extends Activity {
         for (int a = 0; a < 2; a++) {
             if (usageText[a] == null) continue; // card not built yet
             String p = Store.PFX[a];
-            long use = st.getLong("use_" + p, 0);
+            long use = st.getLong("use_" + p, 0) + GuardService.liveDelta(a);
             boolean goal = prefs.getBoolean(p + "_goal", false);
             long goalMs = Store.goalMs(prefs, p);
             usageText[a].setText(Store.dur(use));
@@ -532,6 +548,46 @@ public final class MainActivity extends Activity {
         Button ok = Ui.pill(this, "Anladım", Ui.GREEN);
         ok.setOnClickListener(v -> dlg.dismiss());
         card.addView(ok, new LinearLayout.LayoutParams(WRAP, dp(44)));
+        dlg.show();
+    }
+
+    private void showDiagnostics() {
+        boolean enabled = false;
+        try {
+            String s = Settings.Secure.getString(getContentResolver(),
+                    Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+            enabled = s != null && s.contains(getPackageName() + "/");
+        } catch (Throwable ignored) {}
+        String ver = "?";
+        try {
+            ver = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+        } catch (Throwable ignored) {}
+        final String report = "FocusGuard v" + ver + " · Android API " + Build.VERSION.SDK_INT + "\n"
+                + "Ayar izni: " + (enabled ? "AÇIK" : "KAPALI") + "\n"
+                + GuardService.diagnostics();
+        LinearLayout card = sheet("Tanılama");
+        TextView m = Ui.text(this, report, 13, Ui.GREY, false);
+        m.setPadding(0, dp(10), 0, dp(16));
+        m.setLineSpacing(dp(3), 1f);
+        card.addView(m);
+        final Dialog dlg = dialog(card);
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER);
+        Button copy = Ui.pill(this, "Kopyala", 0);
+        copy.setOnClickListener(v -> {
+            try {
+                android.content.ClipboardManager cm = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                if (cm != null) cm.setPrimaryClip(android.content.ClipData.newPlainText("FocusGuard", report));
+                android.widget.Toast.makeText(this, "Kopyalandı", android.widget.Toast.LENGTH_SHORT).show();
+            } catch (Throwable ignored) {}
+        });
+        row.addView(copy, new LinearLayout.LayoutParams(WRAP, dp(44)));
+        Button ok = Ui.pill(this, "Kapat", Ui.GREEN);
+        ok.setOnClickListener(v -> dlg.dismiss());
+        LinearLayout.LayoutParams ol = new LinearLayout.LayoutParams(WRAP, dp(44));
+        ol.leftMargin = dp(12);
+        row.addView(ok, ol);
+        card.addView(row);
         dlg.show();
     }
 
